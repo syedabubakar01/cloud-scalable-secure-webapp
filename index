@@ -1,0 +1,23 @@
+Scalable & Secure Cloud Web App
+Served by {{ instance_id }} · {{ az }}
+Leave a message
+{% if status == 'saved' %}
+Message saved to the database.
+{% endif %} {% if status == 'invalid' %}
+Please enter both a name and a message.
+{% endif %} {% if status == 'error' %}
+Could not save your message. Try again.
+{% endif %}
+Name Message Submit
+Latest messages
+{% if db_error %}
+{{ db_error }}
+{% elif not messages %}
+No messages yet.
+{% else %}
+{% for m in messages %}
+{{ m.name }} {{ m.created_at.strftime('%d %b %Y, %H:%M') }} UTC · saved via {{ m.served_by }} {{ m.message }}
+{% endfor %}
+{% endif %}
+Refresh a few times: the instance ID above changes as the load balancer distributes requests.
+ALB → EC2 Auto Scaling (2 AZs) → RDS MySQL Multi-AZ · static files in private S3
