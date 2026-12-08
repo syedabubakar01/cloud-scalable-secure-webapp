@@ -1,2 +1,159 @@
-# cloud-scalable-secure-webapp
-Cloud-Based Deployment of a Scalable and Secure Web Application using AWS and Terraform.
+# Cloud-Based Deployment of a Scalable and Secure Web Application
+
+A three-tier web application deployed on AWS across two Availability Zones. It scales automatically with load, keeps its data layer private, and is monitored and audited. All infrastructure is defined with Terraform.
+
+![CI](https://github.com/<your-username>/cloud-scalable-secure-webapp/actions/workflows/ci.yml/badge.svg)
+
+## Architecture
+
+```mermaid
+flowchart TB
+    U([Users / Browser]) -->|HTTP / HTTPS| ALB
+
+    subgraph VPC["VPC 10.0.0.0/16 (2 Availability Zones)"]
+        subgraph PUB["Public subnets"]
+            ALB[Application Load Balancer]
+            NAT[NAT Gateway]
+        end
+        subgraph APP["Private app subnets - Auto Scaling Group (min 2)"]
+            EC2A[EC2 instance A<br/>Nginx + Flask]
+            EC2B[EC2 instance B<br/>Nginx + Flask]
+        end
+        subgraph DB["Private DB subnets"]
+            RDS[(RDS MySQL<br/>primary + standby)]
+        end
+        ALB --> EC2A & EC2B
+        EC2A & EC2B -->|3306 / TLS| RDS
+        EC2A & EC2B -.->|updates| NAT
+    end
+
+    S3[(S3 - private bucket<br/>static files + release)]
+    CW[CloudWatch + SNS<br/>logs, dashboard, alarms]
+    CT[CloudTrail<br/>audit log]
+    EC2A & EC2B -.-> S3
+    EC2A & EC2B -.-> CW
+```
+
+| Tier | AWS services |
+|------|--------------|
+| Presentation | Application Load Balancer (public subnets), health checks on `/health` |
+| Application | EC2 Auto Scaling group (private subnets, 2 AZs), Nginx + gunicorn + Flask |
+| Data | RDS MySQL (private subnets, Multi-AZ standby, encrypted, automated backups) |
+| Storage | S3 bucket with public access blocked (static files + application release) |
+| Security | Security groups per tier, IAM instance role (least privilege), IMDSv2, Secrets Manager, CloudTrail |
+| Observability | CloudWatch dashboard, alarms, log groups; SNS e-mail alerts; AWS Budget |
+
+### Security group rules
+
+| Security group | Port | Direction | Source |
+|----------------|------|-----------|--------|
+| Load balancer | TCP 80, 443 | Inbound | Internet |
+| Application servers | TCP 80 | Inbound | Load balancer SG only |
+| Application servers | TCP 22 | Inbound | Administrator IP only (optional, `admin_cidr`) |
+| Database | TCP 3306 | Inbound | Application server SG only |
+| All | All | Outbound | Allowed |
+
+## Repository layout
+
+```
+.
+├── app/                    Flask application (served by gunicorn behind Nginx)
+│   ├── app.py
+│   ├── schema.sql
+│   ├── requirements.txt
+│   ├── templates/index.html
+│   └── static/style.css    (uploaded to the private S3 bucket)
+├── terraform/              Infrastructure as code
+│   ├── vpc.tf              VPC, 6 subnets, IGW, NAT, route tables
+│   ├── security_groups.tf  layered security groups
+│   ├── iam.tf              least-privilege instance role
+│   ├── s3.tf               private bucket, app release + static files
+│   ├── rds.tf              Multi-AZ encrypted MySQL, managed password
+│   ├── alb.tf              load balancer, target group, listeners
+│   ├── asg.tf              launch template, Auto Scaling group, CPU policy
+│   ├── monitoring.tf       logs, dashboard, alarms, SNS, budget
+│   ├── cloudtrail.tf       audit logging
+│   └── templates/user_data.sh.tftpl   server bootstrap
+├── scripts/
+│   ├── load_test.sh        triggers scale-out
+│   ├── failure_test.sh     terminates an instance, checks availability
+│   ├── security_check.sh   checks the DB is not reachable from the internet
+│   └── teardown.sh         destroys everything
+└── .github/workflows/ci.yml
+```
+
+## Prerequisites
+
+- An AWS account with **MFA enabled** and an IAM administrator user (do not use the root account for routine work)
+- [Terraform](https://developer.hashicorp.com/terraform/install) >= 1.5 and the [AWS CLI](https://aws.amazon.com/cli/) configured (`aws configure`)
+
+## Deploy
+
+```bash
+git clone https://github.com/<your-username>/cloud-scalable-secure-webapp.git
+cd cloud-scalable-secure-webapp/terraform
+
+cp terraform.tfvars.example terraform.tfvars   # set alarm_email at least
+terraform init
+terraform plan
+terraform apply
+```
+
+Creating the Multi-AZ database takes 10-15 minutes. When it finishes:
+
+1. Confirm the **SNS subscription e-mail** from AWS, otherwise no alerts are delivered.
+2. Open the `app_url` output in a browser. Refresh several times: the instance ID in the header changes as the load balancer spreads requests across both AZs.
+
+> **Cost warning:** the NAT gateway, load balancer and Multi-AZ database are billed per hour. Set `db_multi_az = false` for short experiments and run `scripts/teardown.sh` at the end of every session.
+
+## How the pieces work
+
+- **Network isolation:** app servers and the database live in private subnets. Only the load balancer is public. The database subnets have no route to the internet at all.
+- **No stored credentials:** servers use an IAM role. The database password is generated by RDS, stored in Secrets Manager and read by the app at runtime (the app re-reads it if RDS rotates it).
+- **Encryption:** RDS storage, EBS volumes and S3 are encrypted at rest; the app connects to MySQL over TLS using the RDS CA bundle; the bucket policy denies non-TLS access. Set `certificate_arn` to serve HTTPS from the load balancer.
+- **High availability:** at least two instances (one per AZ), ELB health checks replace failed instances, and the RDS standby takes over if the primary fails.
+- **Auto scaling:** a target-tracking policy keeps average CPU near `cpu_target_percent` (default 50%), between `asg_min_size` and `asg_max_size`.
+- **Rolling updates:** change a file in `app/`, run `terraform apply`, and the Auto Scaling group replaces instances gradually.
+- **Faster scale-out (optional):** build an AMI from a configured instance and set `custom_ami_id`.
+- **Shell access without SSH:** use SSM Session Manager (`aws ssm start-session --target <instance-id>`).
+
+## Testing
+
+| # | Test | How | Expected result |
+|---|------|-----|-----------------|
+| 1 | Load balancer serves the app | Open `app_url` | Page is displayed |
+| 2 | Data is stored | Submit a message in the form | Message appears in the list (stored in RDS) |
+| 3 | Instance failure | `./scripts/failure_test.sh "$(terraform -chdir=terraform output -raw app_url)" "$(terraform -chdir=terraform output -raw asg_name)"` | Service stays available; replacement instance launches |
+| 4 | Auto scaling | `./scripts/load_test.sh "$(terraform -chdir=terraform output -raw app_url)" 300 20` | CPU rises, extra instance is added |
+| 5 | Database not public | `./scripts/security_check.sh "$(terraform -chdir=terraform output -raw db_endpoint)"` (from outside the VPC) | Connection refused / times out |
+| 6 | Alerting | Keep the load running past the CPU alarm threshold (70%) | Alert e-mail received |
+
+Useful endpoints: `/health` (load balancer check), `/health/db` (database check), `/compute?n=100000` (CPU load), `/api/messages` (JSON).
+
+## Clean up
+
+```bash
+./scripts/teardown.sh
+```
+
+## Run the app locally (optional)
+
+```bash
+cd app
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+export DB_HOST=127.0.0.1 DB_USER=root DB_PASSWORD=secret DB_NAME=webapp   # a local MySQL
+python app.py                                                               # http://127.0.0.1:8000
+```
+
+## Possible extensions
+
+- Remote Terraform state (S3 + DynamoDB lock)
+- CI/CD deployment pipeline (the included workflow only validates)
+- CloudFront with a custom domain and ACM certificate
+- One NAT gateway per AZ for full AZ-failure tolerance
+- Containers (ECS/Fargate) or serverless for further automation and cost savings
+
+## License
+
+MIT
